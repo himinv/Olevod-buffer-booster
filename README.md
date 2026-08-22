@@ -11,6 +11,14 @@
 
 > 本脚本只改善客户端预载与内存复用，不能提高目标服务器本身的速度，也不会绕过登录、VIP、DRM 或其他访问限制。
 
+## 本地项目结构
+
+- `olevod-buffer-booster.user.js`：当前公开版，继续开发的主文件。
+- `versions/olevod-buffer-v1.6.0.user.js`：稳定版历史快照。
+- `versions/olevod-buffer-experimental-v2.4.0.user.js`：实验版历史快照。
+- `versions/olevod-buffer-booster-c-local-20260702.user.js`：C 盘本地公开版快照。
+- `docs/olevod-v2.4.0-chrome-guide.md`：Chrome/Tampermonkey 安装与验证指南。
+
 ## 2. 安装 Tampermonkey
 
 1. 打开 Chrome 网上应用店。
