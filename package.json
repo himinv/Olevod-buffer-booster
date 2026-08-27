@@ -1,0 +1,9 @@
+{
+  "name": "olevod-buffer-booster",
+  "version": "2.5.0",
+  "private": true,
+  "scripts": {
+    "test": "node --test tests/*.test.cjs",
+    "verify": "node --check olevod-buffer-booster.user.js && node --check versions/olevod-buffer-experimental-v2.5.0.user.js && node --test tests/*.test.cjs"
+  }
+}

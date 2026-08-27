@@ -1,26 +1,247 @@
 // ==UserScript==
 // @name         欧乐影院 HLS 缓冲增强
-// @namespace    https://github.com/mingwei8709-hub/olevod-buffer-booster
-// @version      2.4.0
-// @description  三路预载 HLS 分片，并通过内存缓存减少播放器重复下载。
+// @namespace    https://github.com/himinv/Olevod-buffer-booster
+// @version      2.5.0
+// @description  自适应预载 HLS 分片，并显示逐分片速度与播放器等待原因。
 // @match        https://www.olevod.com/player/*
-// @homepageURL  https://github.com/mingwei8709-hub/olevod-buffer-booster
-// @supportURL   https://github.com/mingwei8709-hub/olevod-buffer-booster/issues
-// @downloadURL  https://raw.githubusercontent.com/mingwei8709-hub/olevod-buffer-booster/main/olevod-buffer-booster.user.js
-// @updateURL    https://raw.githubusercontent.com/mingwei8709-hub/olevod-buffer-booster/main/olevod-buffer-booster.user.js
+// @homepageURL  https://github.com/himinv/Olevod-buffer-booster
+// @supportURL   https://github.com/himinv/Olevod-buffer-booster/issues
+// @downloadURL  https://raw.githubusercontent.com/himinv/Olevod-buffer-booster/main/olevod-buffer-booster.user.js
+// @updateURL    https://raw.githubusercontent.com/himinv/Olevod-buffer-booster/main/olevod-buffer-booster.user.js
 // @run-at       document-start
 // @grant        unsafeWindow
 // ==/UserScript==
+
+const OlevodBufferCore = (() => {
+  'use strict';
+
+  function segmentLabel(rawUrl) {
+    try {
+      const name = new URL(rawUrl).pathname.split('/').pop() || rawUrl;
+      const match = name.match(/seg-(\d+)/i);
+      return match ? match[1] : name;
+    } catch (error) {
+      return rawUrl;
+    }
+  }
+
+  function createTransferMetric({
+    url,
+    source,
+    startedAt,
+    endedAt,
+    bytes = 0,
+    outcome,
+    detail = '',
+  }) {
+    const durationMs = Math.max(0, Math.round(endedAt - startedAt));
+    const mbps = durationMs > 0 && bytes > 0
+      ? Math.round((bytes * 8 / durationMs / 1000) * 10) / 10
+      : 0;
+    return {
+      segment: segmentLabel(url),
+      source,
+      durationMs,
+      bytes,
+      mbps,
+      outcome,
+      detail,
+    };
+  }
+
+  function deriveWaitReason({
+    hasVideo,
+    paused,
+    seeking,
+    readyState,
+    forwardBufferSeconds,
+    currentSegment,
+    playerRequests = [],
+    prefetchRequests = [],
+    recentFailures = [],
+    hasPlaylist,
+  }) {
+    if (!hasVideo) return { code: 'no-video' };
+    if (seeking) return { code: 'seeking' };
+    if (paused) return { code: 'paused' };
+    if (!hasPlaylist) return { code: 'playlist-wait' };
+    if (forwardBufferSeconds > 30 && readyState >= 3) return { code: 'buffer-healthy' };
+
+    const playerRequest = playerRequests[0];
+    if (playerRequest && forwardBufferSeconds < 1) {
+      return {
+        code: playerRequest.source === 'prefetch-wait' ? 'prefetch-wait' : 'player-network',
+        segment: playerRequest.segment,
+        elapsedMs: playerRequest.elapsedMs,
+      };
+    }
+
+    const prefetchRequest = prefetchRequests[0];
+    if (prefetchRequest && forwardBufferSeconds < 1) {
+      return {
+        code: 'prefetch-slow',
+        segment: prefetchRequest.segment,
+        elapsedMs: prefetchRequest.elapsedMs,
+      };
+    }
+
+    const failure = recentFailures[0];
+    if (failure && forwardBufferSeconds < 1) {
+      return { code: 'recent-failure', segment: failure.segment, detail: failure.detail };
+    }
+
+    return {
+      code: forwardBufferSeconds < 30 ? 'buffer-low' : 'buffer-filling',
+      segment: currentSegment,
+    };
+  }
+
+  function choosePrefetchPolicy({
+    forwardBufferSeconds,
+    waitReason,
+    recentFailureCount,
+    recentMedianMbps = 0,
+  }) {
+    if (waitReason && (waitReason.code === 'prefetch-wait' || waitReason.code === 'player-network')) {
+      return {
+        concurrency: 1,
+        cancelFarAhead: true,
+        prioritySegment: waitReason.segment || null,
+        mode: 'protect-playback',
+      };
+    }
+
+    if (recentFailureCount >= 2) {
+      return {
+        concurrency: 2,
+        cancelFarAhead: false,
+        prioritySegment: null,
+        mode: 'failure-backoff',
+      };
+    }
+
+    if (forwardBufferSeconds < 30 && recentMedianMbps > 0 && recentMedianMbps < 5) {
+      return {
+        concurrency: 2,
+        cancelFarAhead: false,
+        prioritySegment: null,
+        mode: 'slow-link',
+      };
+    }
+
+    if (forwardBufferSeconds < 30) {
+      return {
+        concurrency: 4,
+        cancelFarAhead: false,
+        prioritySegment: null,
+        mode: 'fill-buffer',
+      };
+    }
+
+    if (forwardBufferSeconds >= 90) {
+      return {
+        concurrency: 1,
+        cancelFarAhead: false,
+        prioritySegment: null,
+        mode: 'buffer-healthy',
+      };
+    }
+
+    return {
+      concurrency: 3,
+      cancelFarAhead: false,
+      prioritySegment: null,
+      mode: 'balanced',
+    };
+  }
+
+  function formatWaitReason(reason) {
+    if (!reason) return '等待播放器状态';
+    const elapsed = Number.isFinite(reason.elapsedMs)
+      ? `${(reason.elapsedMs / 1000).toFixed(1)}s`
+      : '';
+    switch (reason.code) {
+      case 'player-network':
+        return `播放器等待 ${reason.segment || '-'}，源站下载 ${elapsed || '进行中'}`;
+      case 'prefetch-wait':
+        return `播放器等待 ${reason.segment || '-'}，预取下载 ${elapsed || '进行中'}`;
+      case 'prefetch-slow':
+        return `缓冲耗尽，最近预取 ${reason.segment || '-'} 已用 ${elapsed || '较久'}`;
+      case 'recent-failure':
+        return `最近分片 ${reason.segment || '-'} 下载失败${reason.detail ? `：${reason.detail}` : ''}`;
+      case 'playlist-wait':
+        return '等待 M3U8 播放清单';
+      case 'seeking':
+        return '拖动进度后重新定位分片';
+      case 'paused':
+        return '播放器已暂停';
+      case 'no-video':
+        return '等待播放器初始化';
+      case 'buffer-healthy':
+        return '前向缓冲充足';
+      case 'buffer-low':
+        return '前向缓冲偏低，正在加速填充';
+      default:
+        return '正在填充前向缓冲';
+    }
+  }
+
+  function formatTransferMetric(metric) {
+    const sourceLabels = {
+      prefetch: '预取',
+      'player-network': '播放器',
+      'prefetch-wait': '等待预取',
+      'memory-cache': '内存',
+    };
+    const outcomeLabels = {
+      success: '成功',
+      error: '失败',
+      timeout: '超时',
+      aborted: '取消',
+    };
+    const sizeMb = Number.isFinite(metric.bytes)
+      ? (metric.bytes / 1048576).toFixed(1)
+      : '0.0';
+    const durationSeconds = Number.isFinite(metric.durationMs)
+      ? (metric.durationMs / 1000).toFixed(1)
+      : '0.0';
+    const speed = Number.isFinite(metric.mbps) ? metric.mbps.toFixed(1) : '0.0';
+    const detail = metric.detail ? ` ${metric.detail}` : '';
+    return `${metric.segment || '-'} ${sourceLabels[metric.source] || metric.source} ${sizeMb}MB ${durationSeconds}s ${speed}Mbps ${outcomeLabels[metric.outcome] || metric.outcome}${detail}`;
+  }
+
+  function selectPrefetchesToCancel(requests, policy) {
+    if (!policy || !policy.cancelFarAhead) return [];
+    return requests
+      .filter((request) => request.segment !== policy.prioritySegment)
+      .map((request) => request.url);
+  }
+
+  return {
+    createTransferMetric,
+    deriveWaitReason,
+    formatWaitReason,
+    formatTransferMetric,
+    selectPrefetchesToCancel,
+    choosePrefetchPolicy,
+    segmentLabel,
+  };
+})();
+
+if (typeof module !== 'undefined' && module.exports) {
+  module.exports = OlevodBufferCore;
+}
 
 (() => {
   'use strict';
 
   const targetBufferSeconds = 180;
   const targetBufferBytes = 300000000;
-  const prefetchConcurrency = 3;
+  const defaultPrefetchConcurrency = 3;
   const prefetchLookahead = 18;
   const pageWindow = typeof unsafeWindow === 'undefined' ? window : unsafeWindow;
   const status = {
+    version: '2.5.0',
     defaultsPatched: false,
     instancePatched: false,
     forwardBufferSeconds: 0,
@@ -38,6 +259,15 @@
     cacheHits: 0,
     cacheBytes: 0,
     loaderPatched: false,
+    playerRequests: [],
+    transferHistory: [],
+    prefetchRequests: [],
+    waitReason: { code: 'playlist-wait' },
+    waitReasonText: '等待 M3U8 播放清单',
+    currentConcurrency: defaultPrefetchConcurrency,
+    prefetchMode: 'balanced',
+    recentMedianMbps: 0,
+    adaptivePrefetchCanceled: 0,
   };
 
   const prefetchState = {
@@ -50,6 +280,7 @@
     ownUrls: new Set(),
     completedUrls: new Set(),
     activeRequests: new Map(),
+    playerRequests: new Map(),
     mediaCache: new Map(),
     cacheBytes: 0,
     videoReadyAfter: 0,
@@ -59,6 +290,68 @@
   };
 
   pageWindow.__olevodBufferBooster = status;
+
+  const transferHistoryLimit = 30;
+
+  function recordTransfer(input) {
+    const metric = OlevodBufferCore.createTransferMetric(input);
+    status.transferHistory.push(metric);
+    if (status.transferHistory.length > transferHistoryLimit) {
+      status.transferHistory.splice(0, status.transferHistory.length - transferHistoryLimit);
+    }
+    const recentSpeeds = status.transferHistory
+      .filter((item) => item.outcome === 'success' && item.mbps > 0)
+      .slice(-10)
+      .map((item) => item.mbps)
+      .sort((left, right) => left - right);
+    if (recentSpeeds.length) {
+      const middle = Math.floor(recentSpeeds.length / 2);
+      status.recentMedianMbps = recentSpeeds.length % 2
+        ? recentSpeeds[middle]
+        : Math.round(((recentSpeeds[middle - 1] + recentSpeeds[middle]) / 2) * 10) / 10;
+    }
+    return metric;
+  }
+
+  function syncPlayerRequestsStatus() {
+    const now = pageWindow.performance.now();
+    status.playerRequests = Array.from(prefetchState.playerRequests.values(), (request) => ({
+      segment: OlevodBufferCore.segmentLabel(request.url),
+      source: request.source,
+      elapsedMs: Math.max(0, Math.round(now - request.startedAt)),
+    })).sort((left, right) => Number(left.segment) - Number(right.segment));
+  }
+
+  function beginPlayerRequest(url, source, owner) {
+    const request = {
+      url,
+      source,
+      owner,
+      startedAt: pageWindow.performance.now(),
+      finished: false,
+    };
+    prefetchState.playerRequests.set(url, request);
+    syncPlayerRequestsStatus();
+    return request;
+  }
+
+  function finishPlayerRequest(request, outcome, bytes = 0, detail = '') {
+    if (!request || request.finished) return;
+    request.finished = true;
+    if (prefetchState.playerRequests.get(request.url) === request) {
+      prefetchState.playerRequests.delete(request.url);
+    }
+    recordTransfer({
+      url: request.url,
+      source: request.source,
+      startedAt: request.startedAt,
+      endedAt: pageWindow.performance.now(),
+      bytes,
+      outcome,
+      detail,
+    });
+    syncPlayerRequestsStatus();
+  }
 
   function patchConfig(config) {
     if (!config || typeof config !== 'object') return false;
@@ -128,6 +421,8 @@
         this.callbacks = null;
         this.stats = createLoadStats();
         this.aborted = false;
+        this.normalRequest = null;
+        this.waitRequest = null;
       }
 
       load(context, config, callbacks) {
@@ -138,18 +433,31 @@
         const url = canonicalUrl(context.url);
         const cached = takeCachedSegment(url, context);
         if (cached) {
+          const now = pageWindow.performance.now();
+          recordTransfer({
+            url,
+            source: 'memory-cache',
+            startedAt: now,
+            endedAt: now,
+            bytes: cached.data.byteLength,
+            outcome: 'success',
+            detail: 'cache hit',
+          });
           this.deliver(cached);
           return;
         }
 
         const pending = prefetchState.activeRequests.get(url);
         if (pending) {
+          this.waitRequest = beginPlayerRequest(url, 'prefetch-wait', this);
           pending.promise.then(() => {
             if (this.aborted) return;
             const completed = takeCachedSegment(url, context);
             if (completed) {
+              finishPlayerRequest(this.waitRequest, 'success', 0, 'prefetch completed');
               this.deliver(completed);
             } else {
+              finishPlayerRequest(this.waitRequest, 'error', 0, 'prefetch unavailable; using player network');
               this.loadNormally(context, config, callbacks);
             }
           });
@@ -161,8 +469,45 @@
 
       loadNormally(context, config, callbacks) {
         if (this.aborted) return;
+        const url = canonicalUrl(context.url);
+        this.normalRequest = beginPlayerRequest(url, 'player-network', this);
         this.delegate = new OriginalLoader(this.loaderConfig);
-        this.delegate.load(context, config, callbacks);
+        const wrappedCallbacks = {
+          ...callbacks,
+          onSuccess: (response, stats, callbackContext, networkDetails) => {
+            const bytes = response && response.data && Number.isFinite(response.data.byteLength)
+              ? response.data.byteLength
+              : stats && Number.isFinite(stats.loaded)
+                ? stats.loaded
+                : 0;
+            finishPlayerRequest(this.normalRequest, 'success', bytes);
+            if (callbacks.onSuccess) {
+              callbacks.onSuccess(response, stats, callbackContext, networkDetails);
+            }
+          },
+          onError: (error, callbackContext, networkDetails, stats) => {
+            const detail = error && (error.text || error.code || error.message)
+              ? String(error.text || error.code || error.message)
+              : 'network error';
+            finishPlayerRequest(this.normalRequest, 'error', stats && stats.loaded ? stats.loaded : 0, detail);
+            if (callbacks.onError) {
+              callbacks.onError(error, callbackContext, networkDetails, stats);
+            }
+          },
+          onTimeout: (stats, callbackContext, networkDetails) => {
+            finishPlayerRequest(this.normalRequest, 'timeout', stats && stats.loaded ? stats.loaded : 0, 'timeout');
+            if (callbacks.onTimeout) {
+              callbacks.onTimeout(stats, callbackContext, networkDetails);
+            }
+          },
+          onAbort: (stats, callbackContext, networkDetails) => {
+            finishPlayerRequest(this.normalRequest, 'aborted', stats && stats.loaded ? stats.loaded : 0, 'aborted');
+            if (callbacks.onAbort) {
+              callbacks.onAbort(stats, callbackContext, networkDetails);
+            }
+          },
+        };
+        this.delegate.load(context, config, wrappedCallbacks);
         this.stats = this.delegate.stats;
       }
 
@@ -196,7 +541,9 @@
 
       abort() {
         this.aborted = true;
+        finishPlayerRequest(this.waitRequest, 'aborted', 0, 'aborted');
         if (this.delegate) {
+          finishPlayerRequest(this.normalRequest, 'aborted', this.stats.loaded || 0, 'aborted');
           this.delegate.abort();
         } else {
           this.stats.aborted = true;
@@ -208,6 +555,8 @@
 
       destroy() {
         this.aborted = true;
+        finishPlayerRequest(this.waitRequest, 'aborted', 0, 'destroyed');
+        finishPlayerRequest(this.normalRequest, 'aborted', this.stats.loaded || 0, 'destroyed');
         if (this.delegate) this.delegate.destroy();
         this.delegate = null;
         this.context = null;
@@ -504,9 +853,11 @@
   async function prefetchSegment(url) {
     const generation = prefetchState.generation;
     const controller = new pageWindow.AbortController();
+    const startedAt = pageWindow.performance.now();
     let resolveRequest;
     const request = {
       controller,
+      startedAt,
       promise: new Promise((resolve) => {
         resolveRequest = resolve;
       }),
@@ -543,10 +894,29 @@
       syncCacheStatus();
       prefetchState.completedUrls.add(url);
       status.prefetchCompleted = prefetchState.completedUrls.size;
-      status.prefetchMessage = 'Three-way memory prefetch active';
+      status.prefetchMessage = 'Adaptive memory prefetch active';
+      recordTransfer({
+        url,
+        source: 'prefetch',
+        startedAt,
+        endedAt: pageWindow.performance.now(),
+        bytes: data.byteLength,
+        outcome: 'success',
+      });
       request.resolve(data);
     } catch (error) {
       request.resolve(null);
+      if (generation === prefetchState.generation) {
+        recordTransfer({
+          url,
+          source: 'prefetch',
+          startedAt,
+          endedAt: pageWindow.performance.now(),
+          bytes: 0,
+          outcome: error && error.name === 'AbortError' ? 'aborted' : 'error',
+          detail: error && error.message ? error.message : 'unknown error',
+        });
+      }
       if (generation === prefetchState.generation && (!error || error.name !== 'AbortError')) {
         status.prefetchFailed += 1;
         status.prefetchMessage = `Prefetch failed: ${error && error.message ? error.message : 'unknown error'}`;
@@ -575,6 +945,11 @@
   function syncActiveStatus() {
     status.prefetchActive = prefetchState.activeRequests.size;
     status.activeSegments = Array.from(prefetchState.activeRequests.keys(), segmentLabel);
+    const now = pageWindow.performance.now();
+    status.prefetchRequests = Array.from(prefetchState.activeRequests, ([url, request]) => ({
+      segment: segmentLabel(url),
+      elapsedMs: Math.max(0, Math.round(now - request.startedAt)),
+    })).sort((left, right) => Number(left.segment) - Number(right.segment));
   }
 
   function syncCacheStatus() {
@@ -599,6 +974,23 @@
     status.prefetchMessage = message;
   }
 
+  function applyPrefetchPolicy(policy) {
+    const active = Array.from(prefetchState.activeRequests.keys(), (url) => ({
+      url,
+      segment: segmentLabel(url),
+    }));
+    const urlsToCancel = OlevodBufferCore.selectPrefetchesToCancel(active, policy);
+    for (const url of urlsToCancel) {
+      const request = prefetchState.activeRequests.get(url);
+      if (!request) continue;
+      request.controller.abort();
+      request.resolve(null);
+      prefetchState.activeRequests.delete(url);
+      status.adaptivePrefetchCanceled += 1;
+    }
+    syncActiveStatus();
+  }
+
   function resetPrefetchState(message) {
     prefetchState.generation += 1;
     cancelActivePrefetches(message);
@@ -609,6 +1001,7 @@
     prefetchState.manifestUrls.clear();
     prefetchState.knownUrls.clear();
     prefetchState.ownUrls.clear();
+    prefetchState.playerRequests.clear();
     clearMemoryCache();
     prefetchState.resourceCutoff = pageWindow.performance.now() - 500;
     prefetchState.videoReadyAfter = pageWindow.performance.now() + 1500;
@@ -618,6 +1011,9 @@
     status.stalePrefetchCanceled = 0;
     status.currentSegment = '-';
     status.cacheHits = 0;
+    status.playerRequests = [];
+    status.transferHistory = [];
+    status.recentMedianMbps = 0;
     pageWindow.setTimeout(() => {
       for (const entry of pageWindow.performance.getEntriesByType('resource')) {
         recordResource(entry);
@@ -685,9 +1081,11 @@
     syncCacheStatus();
   }
 
-  function pumpPrefetch(video) {
+  function pumpPrefetch(video, policy) {
     if (!video) return;
     if (pageWindow.performance.now() < prefetchState.videoReadyAfter) return;
+    if (status.forwardBufferSeconds >= targetBufferSeconds) return;
+    if (policy && policy.mode === 'protect-playback') return;
 
     const base = prefetchState.latestSegment;
     const currentUrl = prefetchState.latestObservedUrl;
@@ -721,12 +1119,13 @@
     }
 
     for (const rawUrl of candidateUrls) {
-      if (prefetchState.activeRequests.size >= prefetchConcurrency) break;
+      if (prefetchState.activeRequests.size >= status.currentConcurrency) break;
       const url = canonicalUrl(rawUrl);
       if (
         prefetchState.knownUrls.has(url) ||
         prefetchState.completedUrls.has(url) ||
-        prefetchState.activeRequests.has(url)
+        prefetchState.activeRequests.has(url) ||
+        prefetchState.playerRequests.has(url)
       ) {
         continue;
       }
@@ -787,7 +1186,11 @@
       background: 'rgba(0, 0, 0, 0.78)',
       color: '#ffd166',
       font: '12px/1.4 sans-serif',
-      pointerEvents: 'none',
+      pointerEvents: 'auto',
+      whiteSpace: 'nowrap',
+      maxWidth: 'calc(100vw - 24px)',
+      overflow: 'hidden',
+      textOverflow: 'ellipsis',
     });
     document.documentElement.appendChild(badge);
     return badge;
@@ -799,7 +1202,35 @@
     status.forwardBufferSeconds = getForwardBufferSeconds(video);
 
     ensureVideoListeners(video);
-    pumpPrefetch(video);
+    syncPlayerRequestsStatus();
+    syncActiveStatus();
+
+    const recentFailures = status.transferHistory
+      .filter((metric) => metric.outcome === 'error' || metric.outcome === 'timeout')
+      .slice(-5);
+    status.waitReason = OlevodBufferCore.deriveWaitReason({
+      hasVideo: Boolean(video),
+      paused: Boolean(video && video.paused),
+      seeking: Boolean(video && video.seeking),
+      readyState: video ? video.readyState : 0,
+      forwardBufferSeconds: status.forwardBufferSeconds,
+      currentSegment: status.currentSegment,
+      playerRequests: status.playerRequests,
+      prefetchRequests: status.prefetchRequests,
+      recentFailures,
+      hasPlaylist: prefetchState.playlistSegments.length > 0,
+    });
+    status.waitReasonText = OlevodBufferCore.formatWaitReason(status.waitReason);
+    const policy = OlevodBufferCore.choosePrefetchPolicy({
+      forwardBufferSeconds: status.forwardBufferSeconds,
+      waitReason: status.waitReason,
+      recentFailureCount: recentFailures.length,
+      recentMedianMbps: status.recentMedianMbps,
+    });
+    status.currentConcurrency = policy.concurrency;
+    status.prefetchMode = policy.mode;
+    applyPrefetchPolicy(policy);
+    pumpPrefetch(video, policy);
 
     if (!status.defaultsPatched && !status.instancePatched) {
       findAndPatchHlsInstance();
@@ -811,20 +1242,28 @@
     const cachedPreview = status.cachedSegments.length
       ? `${status.cachedSegments.slice(0, 6).join(',')}${status.cachedSegments.length > 6 ? ',...' : ''}`
       : '-';
-    const prefetchText = status.prefetchFailed
-      ? ` | failed ${status.prefetchFailed} (hover for details)`
-      : ` | current ${status.currentSegment} | prefetch ${status.prefetchActive}/${prefetchConcurrency} [${status.activeSegments.join(',') || '-'}] | memory ${status.cachedSegments.length} [${cachedPreview}] | hits ${status.cacheHits}`;
+    const failureText = status.prefetchFailed
+      ? ` | failed ${status.prefetchFailed}`
+      : '';
+    const prefetchText = ` | current ${status.currentSegment} | prefetch ${status.prefetchActive}/${status.currentConcurrency} [${status.activeSegments.join(',') || '-'}] | memory ${status.cachedSegments.length} [${cachedPreview}] | hits ${status.cacheHits}${failureText}`;
     badge.textContent = configured
-      ? `Olevod buffer: active | ahead ${status.forwardBufferSeconds.toFixed(0)}s / ${targetBufferSeconds}s${prefetchText}`
+      ? `Olevod buffer: active | ahead ${status.forwardBufferSeconds.toFixed(0)}s / ${targetBufferSeconds}s${prefetchText} | wait ${status.waitReasonText}`
       : `Olevod buffer: waiting | ahead ${status.forwardBufferSeconds.toFixed(0)}s`;
-    badge.title = `${status.prefetchMessage}; loader patched ${status.loaderPatched}; memory ${(status.cacheBytes / 1048576).toFixed(1)} MB; stale requests canceled ${status.stalePrefetchCanceled}`;
+    const recentTransfers = status.transferHistory
+      .slice(-8)
+      .reverse()
+      .map(OlevodBufferCore.formatTransferMetric)
+      .join('\n');
+    badge.title = [
+      `等待原因：${status.waitReasonText}`,
+      `策略：${status.prefetchMode}，并发 ${status.currentConcurrency}，近期中位速度 ${status.recentMedianMbps.toFixed(1)} Mbps`,
+      `${status.prefetchMessage}; loader patched ${status.loaderPatched}; memory ${(status.cacheBytes / 1048576).toFixed(1)} MB`,
+      `取消请求：旧位置 ${status.stalePrefetchCanceled}，自适应 ${status.adaptivePrefetchCanceled}`,
+      recentTransfers ? `最近分片：\n${recentTransfers}` : '最近分片：暂无完整记录',
+    ].join('\n');
   }
 
   observeSegmentRequests();
   pageWindow.setInterval(updateStatus, 500);
   pageWindow.setTimeout(() => pageWindow.clearInterval(fallbackTimer), 30000);
 })();
-
-
-
-
