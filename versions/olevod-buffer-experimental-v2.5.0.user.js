@@ -61,12 +61,13 @@ const OlevodBufferCore = (() => {
     if (seeking) return { code: 'seeking' };
     if (paused) return { code: 'paused' };
     if (!hasPlaylist) return { code: 'playlist-wait' };
-    if (forwardBufferSeconds > 30 && readyState >= 3) return { code: 'buffer-healthy' };
+    if (forwardBufferSeconds >= 90 && readyState >= 3) return { code: 'buffer-healthy' };
 
     const playerRequest = playerRequests[0];
     if (playerRequest && forwardBufferSeconds < 1) {
       return {
         code: playerRequest.source === 'prefetch-wait' ? 'prefetch-wait' : 'player-network',
+        url: playerRequest.url,
         segment: playerRequest.segment,
         elapsedMs: playerRequest.elapsedMs,
       };
@@ -76,12 +77,13 @@ const OlevodBufferCore = (() => {
     if (prefetchRequest && forwardBufferSeconds < 1) {
       return {
         code: 'prefetch-slow',
+        url: prefetchRequest.url,
         segment: prefetchRequest.segment,
         elapsedMs: prefetchRequest.elapsedMs,
       };
     }
 
-    const failure = recentFailures[0];
+    const failure = recentFailures[recentFailures.length - 1];
     if (failure && forwardBufferSeconds < 1) {
       return { code: 'recent-failure', segment: failure.segment, detail: failure.detail };
     }
@@ -102,8 +104,18 @@ const OlevodBufferCore = (() => {
       return {
         concurrency: 1,
         cancelFarAhead: true,
+        priorityUrl: waitReason.url || null,
         prioritySegment: waitReason.segment || null,
         mode: 'protect-playback',
+      };
+    }
+
+    if (forwardBufferSeconds >= 90) {
+      return {
+        concurrency: 1,
+        cancelFarAhead: false,
+        prioritySegment: null,
+        mode: 'buffer-healthy',
       };
     }
 
@@ -131,15 +143,6 @@ const OlevodBufferCore = (() => {
         cancelFarAhead: false,
         prioritySegment: null,
         mode: 'fill-buffer',
-      };
-    }
-
-    if (forwardBufferSeconds >= 90) {
-      return {
-        concurrency: 1,
-        cancelFarAhead: false,
-        prioritySegment: null,
-        mode: 'buffer-healthy',
       };
     }
 
@@ -209,8 +212,16 @@ const OlevodBufferCore = (() => {
   function selectPrefetchesToCancel(requests, policy) {
     if (!policy || !policy.cancelFarAhead) return [];
     return requests
-      .filter((request) => request.segment !== policy.prioritySegment)
+      .filter((request) => policy.priorityUrl
+        ? request.url !== policy.priorityUrl
+        : request.segment !== policy.prioritySegment)
       .map((request) => request.url);
+  }
+
+  function selectRecentFailures(history, windowSize = 10) {
+    return history
+      .slice(-Math.max(0, windowSize))
+      .filter((metric) => metric.outcome === 'error' || metric.outcome === 'timeout');
   }
 
   return {
@@ -219,6 +230,7 @@ const OlevodBufferCore = (() => {
     formatWaitReason,
     formatTransferMetric,
     selectPrefetchesToCancel,
+    selectRecentFailures,
     choosePrefetchPolicy,
     segmentLabel,
   };
@@ -312,6 +324,7 @@ if (typeof module !== 'undefined' && module.exports) {
   function syncPlayerRequestsStatus() {
     const now = pageWindow.performance.now();
     status.playerRequests = Array.from(prefetchState.playerRequests.values(), (request) => ({
+      url: request.url,
       segment: OlevodBufferCore.segmentLabel(request.url),
       source: request.source,
       elapsedMs: Math.max(0, Math.round(now - request.startedAt)),
@@ -466,7 +479,11 @@ if (typeof module !== 'undefined' && module.exports) {
       loadNormally(context, config, callbacks) {
         if (this.aborted) return;
         const url = canonicalUrl(context.url);
-        this.normalRequest = beginPlayerRequest(url, 'player-network', this);
+        const isMediaRequest = context.type === 'media-fragment' ||
+          (!context.type && isMediaSegmentUrl(url));
+        this.normalRequest = isMediaRequest
+          ? beginPlayerRequest(url, 'player-network', this)
+          : null;
         this.delegate = new OriginalLoader(this.loaderConfig);
         const wrappedCallbacks = {
           ...callbacks,
@@ -943,6 +960,7 @@ if (typeof module !== 'undefined' && module.exports) {
     status.activeSegments = Array.from(prefetchState.activeRequests.keys(), segmentLabel);
     const now = pageWindow.performance.now();
     status.prefetchRequests = Array.from(prefetchState.activeRequests, ([url, request]) => ({
+      url,
       segment: segmentLabel(url),
       elapsedMs: Math.max(0, Math.round(now - request.startedAt)),
     })).sort((left, right) => Number(left.segment) - Number(right.segment));
@@ -1201,9 +1219,7 @@ if (typeof module !== 'undefined' && module.exports) {
     syncPlayerRequestsStatus();
     syncActiveStatus();
 
-    const recentFailures = status.transferHistory
-      .filter((metric) => metric.outcome === 'error' || metric.outcome === 'timeout')
-      .slice(-5);
+    const recentFailures = OlevodBufferCore.selectRecentFailures(status.transferHistory, 10);
     status.waitReason = OlevodBufferCore.deriveWaitReason({
       hasVideo: Boolean(video),
       paused: Boolean(video && video.paused),
