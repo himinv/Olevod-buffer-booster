@@ -6,6 +6,23 @@ const filename = path.join(__dirname, '..', 'olevod-ad-guard.user.js');
 const core = fs.existsSync(filename) ? require(filename) : {};
 const base = 'https://www.olevod.com/player/vod/4-46680-188.html';
 
+test('blocks the reported Trip affiliate link on a trusted click', () => {
+  const anchor = {
+    href: 'https://sg.trip.com/?Allianceid=5769226&SID=149282477&utm_campaign=campaign&trip_sub1=example&trip_sub3=D11161229&locale=en-sg',
+    closest: () => null,
+  };
+  assert.equal(core.blockLink({target:{closest:()=>anchor},isTrusted:true},base), true);
+});
+
+test('leaves normal Trip links and other affiliate campaigns alone', () => {
+  for (const href of ['https://sg.trip.com/', 'https://sg.trip.com/hotels/?locale=en-sg',
+    'https://sg.trip.com/?Allianceid=123&SID=149282477',
+    'https://sg.trip.com/?Allianceid=5769226&SID=999',
+    'https://nottrip.com/?Allianceid=5769226&SID=149282477']) {
+    assert.equal(core.isAdUrl(href,base),false);
+  }
+});
+
 test('permits same-origin episodes and detail pages', () => {
   for (const url of ['/details-4-46680.html', '/player/vod/4-46680-189.html', base]) {
     assert.equal(core.allowPopup(url, base), true);
@@ -38,6 +55,15 @@ test('window hook blocks popup calls and preserves native argument forwarding', 
   win.open = () => 'bypass';
   assert.equal(win.open('https://ads.example/'),null);
   assert.equal(stats.blockedPopups,2);
+});
+
+test('reprotecting a frame window after document replacement is harmless', () => {
+  const win = {location:{href:base},open(){ throw new Error('popup escaped'); }};
+  const stats = {blockedPopups:0};
+  core.protectOpen(win,stats);
+  assert.doesNotThrow(() => core.protectOpen(win,stats));
+  assert.equal(win.open('https://sg.trip.com/'),null);
+  assert.equal(stats.blockedPopups,1);
 });
 
 test('player pause clicks and ordinary site links are not swallowed', () => {

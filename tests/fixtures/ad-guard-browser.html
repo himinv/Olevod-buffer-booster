@@ -1,0 +1,52 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>Ad guard browser regression</title>
+<style>body{font:18px system-ui;margin:24px}button,a{display:inline-block;margin:8px;padding:12px}iframe{width:95%;height:200px}pre{white-space:pre-wrap}</style>
+<h1>Ad guard regression (local fixture)</h1>
+<p>No advertising requests: native popup calls are recorded locally.</p>
+<button id="add">Add same-origin frame</button>
+<button id="navigate">Replace frame document</button>
+<a id="affiliate" href="https://sg.trip.com/?Allianceid=5769226&SID=149282477" target="_blank">Reported affiliate link</a>
+<a id="normal" href="https://sg.trip.com/hotels/" target="_blank">Normal Trip link</a>
+<pre id="result">Ready</pre>
+<pre id="guard-status"></pre>
+<div id="frames"></div>
+<script>
+  window.popupCalls = [];
+  window.open = (...args) => { popupCalls.push(args); return null; };
+  document.querySelectorAll('a').forEach(a => a.addEventListener('click', e => {
+    e.preventDefault();
+    document.querySelector('#result').textContent = 'LINK REACHED: ' + a.id;
+  }));
+  const frameHTML = `<!doctype html><meta charset="utf-8">
+    <button id="external">Frame external popup</button>
+    <button id="internal">Frame internal popup</button>
+    <script>
+      window.open = (...args) => { parent.popupCalls.push(args); return null; };
+      document.querySelector('#external').onclick = () => {
+        open('https://sg.trip.com/?Allianceid=5769226&SID=149282477');
+        parent.document.querySelector('#result').textContent = JSON.stringify(parent.popupCalls);
+      };
+      document.querySelector('#internal').onclick = () => {
+        open('/details-test.html');
+        parent.document.querySelector('#result').textContent = JSON.stringify(parent.popupCalls);
+      };
+    <\/script>`;
+  document.querySelector('#add').onclick = () => {
+    const f = document.createElement('iframe');
+    f.srcdoc = frameHTML;
+    document.querySelector('#frames').append(f);
+    f.contentWindow.open = (...args) => { popupCalls.push(args); return null; };
+  };
+  document.querySelector('#navigate').onclick = () => {
+    document.querySelector('iframe').srcdoc = frameHTML + '<p>New document</p>';
+  };
+</script>
+<script src="../../olevod-ad-guard.user.js?fixture=1.0.1-r2"></script>
+<script>
+  function showStatus() {
+    document.querySelector('#guard-status').textContent = document.documentElement.getAttribute('data-olevod-ad-guard');
+  }
+  new MutationObserver(showStatus).observe(document.documentElement, {attributes:true,attributeFilter:['data-olevod-ad-guard']});
+  showStatus();
+</script>
