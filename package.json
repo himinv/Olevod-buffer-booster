@@ -1,0 +1,8 @@
+{
+  "name": "olevod-buffer-booster",
+  "private": true,
+  "scripts": {
+    "test": "node --test tests/*.test.cjs",
+    "verify": "node --check olevod-buffer-booster.user.js && node --check olevod-ad-guard.user.js && npm test"
+  }
+}
