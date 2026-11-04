@@ -14,10 +14,22 @@ test('blocks the reported Trip affiliate link on a trusted click', () => {
   assert.equal(core.blockLink({target:{closest:()=>anchor},isTrusted:true},base), true);
 });
 
-test('leaves normal Trip links and other affiliate campaigns alone', () => {
+test('blocks changing Trip affiliate campaigns rather than fixed identifiers', () => {
+  for (const href of [
+    'https://sg.trip.com/?Allianceid=4456481&SID=290044532&trip_sub1=example&locale=en-sg',
+    'https://sg.trip.com/?Allianceid=123&SID=456',
+    'https://www.trip.com/?allianceid=789&sid=123',
+  ]) {
+    const anchor = {href,closest:()=>null};
+    assert.equal(core.blockLink({target:{closest:()=>anchor},isTrusted:true},base),true);
+  }
+});
+
+test('leaves ordinary Trip links and lookalike domains alone', () => {
   for (const href of ['https://sg.trip.com/', 'https://sg.trip.com/hotels/?locale=en-sg',
-    'https://sg.trip.com/?Allianceid=123&SID=149282477',
-    'https://sg.trip.com/?Allianceid=5769226&SID=999',
+    'https://sg.trip.com/?Allianceid=',
+    'https://sg.trip.com/?Allianceid=123',
+    'https://sg.trip.com/?SID=456',
     'https://nottrip.com/?Allianceid=5769226&SID=149282477']) {
     assert.equal(core.isAdUrl(href,base),false);
   }

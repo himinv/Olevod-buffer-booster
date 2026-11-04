@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         欧乐影院 广告抑制
 // @namespace    https://github.com/himinv/Olevod-buffer-booster/ad-guard
-// @version      1.0.1
+// @version      1.0.2
 // @description  拦截欧乐点击广告开窗并隐藏暂停遮罩；可与缓冲增强脚本同时使用。
 // @match        https://www.olevod.com/*
 // @match        https://olevod.com/*
@@ -29,10 +29,11 @@
       const url = new URL(value, base);
       const host = url.hostname.toLowerCase();
       if (adHosts.some(domain => host === domain || host.endsWith('.' + domain))) return true;
-      // User-reported Olevod campaign. Do not classify all Trip pages as ads.
+      // Olevod campaigns rotate affiliate identifiers. Match the campaign
+      // shape rather than a particular ID; ordinary Trip links remain usable.
       const params = new URLSearchParams([...url.searchParams].map(([k, v]) => [k.toLowerCase(), v]));
       return (host === 'trip.com' || host.endsWith('.trip.com')) &&
-        params.get('allianceid') === '5769226' && params.get('sid') === '149282477';
+        Boolean(params.get('allianceid')?.trim() && params.get('sid')?.trim());
     } catch { return false; }
   }
   const guardedOpenFunctions = new WeakSet();
@@ -92,6 +93,34 @@
     }
   }
 
+  const guardedFrameGetters = new WeakSet();
+  function protectFrameAccess(context, onAccess) {
+    let failures = 0;
+    for (const ctor of [context.HTMLIFrameElement, context.HTMLFrameElement]) {
+      if (!ctor) continue;
+      const proto = ctor.prototype;
+      const windowGetter = Object.getOwnPropertyDescriptor(proto, 'contentWindow')?.get;
+      for (const key of ['contentWindow', 'contentDocument']) {
+        const descriptor = Object.getOwnPropertyDescriptor(proto, key);
+        if (!descriptor?.get || guardedFrameGetters.has(descriptor.get)) continue;
+        if (!descriptor.configurable) { failures += 1; continue; }
+        const original = descriptor.get;
+        function guardedGetter() {
+          const value = Reflect.apply(original, this, []);
+          const child = key === 'contentWindow' ? value :
+            (windowGetter ? Reflect.apply(windowGetter, this, []) : null);
+          if (child) onAccess(child);
+          return value;
+        }
+        try {
+          Object.defineProperty(proto, key, {...descriptor, get: guardedGetter});
+          guardedFrameGetters.add(guardedGetter);
+        } catch { failures += 1; }
+      }
+    }
+    return failures;
+  }
+
   // Iframes have separate window.open and anchor prototypes. @noframes only
   // prevents duplicate userscript startup; accessible child documents still
   // need protection. Cross-origin frames are deliberately not accessed further.
@@ -121,6 +150,15 @@
       const doc = context.document;
       if (documents.has(doc)) return;
       documents.add(doc);
+      // MutationObservers run after synchronous script. Guard when the page
+      // reads a fresh frame's window/document, before it can capture open().
+      stats.frameHookErrors += protectFrameAccess(context, child => {
+        try { if (child.document) watchDocument(child, true); }
+        catch {
+          stats.frameAccessFailures += 1;
+          changed();
+        }
+      });
       if (isChild) {
         // about:blank/srcdoc inherit the embedding origin, not a URL usable as
         // the base for relative episode links. Keep the page's HTTP(S) base.
@@ -148,7 +186,7 @@
   }
   const win = typeof unsafeWindow === 'undefined' ? window : unsafeWindow;
   if (win.__olevodAdGuard) return;
-  const stats = {version: '1.0.1', blockedPopups: 0, blockedLinks: 0, openProtected: false,
+  const stats = {version: '1.0.2', blockedPopups: 0, blockedLinks: 0, openProtected: false,
     protectedFrameDocuments: 0, frameAccessFailures: 0, frameHookErrors: 0};
   win.__olevodAdGuard = stats;
   const publish = () => {

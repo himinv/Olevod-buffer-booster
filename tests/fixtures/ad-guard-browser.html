@@ -6,6 +6,8 @@
 <p>No advertising requests: native popup calls are recorded locally.</p>
 <button id="add">Add same-origin frame</button>
 <button id="navigate">Replace frame document</button>
+<button id="delayed">Run delayed fresh-frame popup</button>
+<button id="document-path">Run fresh-frame document popup</button>
 <a id="affiliate" href="https://sg.trip.com/?Allianceid=5769226&SID=149282477" target="_blank">Reported affiliate link</a>
 <a id="normal" href="https://sg.trip.com/hotels/" target="_blank">Normal Trip link</a>
 <pre id="result">Ready</pre>
@@ -13,6 +15,9 @@
 <div id="frames"></div>
 <script>
   window.popupCalls = [];
+  // Capture only to install the harmless test sink before the guard reads it.
+  const nativeFrameWindow = Object.getOwnPropertyDescriptor(HTMLIFrameElement.prototype, 'contentWindow').get;
+  const recordPopup = (...args) => { popupCalls.push(args); return null; };
   window.open = (...args) => { popupCalls.push(args); return null; };
   document.querySelectorAll('a').forEach(a => a.addEventListener('click', e => {
     e.preventDefault();
@@ -36,13 +41,29 @@
     const f = document.createElement('iframe');
     f.srcdoc = frameHTML;
     document.querySelector('#frames').append(f);
-    f.contentWindow.open = (...args) => { popupCalls.push(args); return null; };
+    nativeFrameWindow.call(f).open = recordPopup;
   };
   document.querySelector('#navigate').onclick = () => {
     document.querySelector('iframe').srcdoc = frameHTML + '<p>New document</p>';
   };
+  function delayedPopup(useDocument) {
+    document.querySelector('#result').textContent = 'Waiting for delayed popup attempt';
+    setTimeout(() => {
+      const f = document.createElement('iframe');
+      document.querySelector('#frames').append(f);
+      // Emulate an ad obtaining a pristine frame opener before observers run.
+      // The native sink is replaced so even the old version opens no ad site.
+      nativeFrameWindow.call(f).open = recordPopup;
+      const child = useDocument ? f.contentDocument.defaultView : f.contentWindow;
+      child.open('https://sg.trip.com/?Allianceid=4456481&SID=290044532&trip_sub1=example');
+      f.remove();
+      document.querySelector('#result').textContent = JSON.stringify(popupCalls);
+    }, 1500);
+  }
+  document.querySelector('#delayed').onclick = () => delayedPopup(false);
+  document.querySelector('#document-path').onclick = () => delayedPopup(true);
 </script>
-<script src="../../olevod-ad-guard.user.js?fixture=1.0.1-r2"></script>
+<script src="../../olevod-ad-guard.user.js?fixture=1.0.2"></script>
 <script>
   function showStatus() {
     document.querySelector('#guard-status').textContent = document.documentElement.getAttribute('data-olevod-ad-guard');
